@@ -163,10 +163,16 @@ void msm_cpuidle_set_sleep_disable(bool disable)
        pr_info("%s:sleep_disabled=%d\n",__func__,disable);
 }
 
+/**
+ * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
+ *
+ * Returns an s32 latency value
+ */
 s32 msm_cpuidle_get_deep_idle_latency(void)
 {
 	return 10;
 }
+EXPORT_SYMBOL(msm_cpuidle_get_deep_idle_latency);
 
 void lpm_suspend_wake_time(uint64_t wakeup_time)
 {
