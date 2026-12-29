@@ -492,6 +492,9 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 	struct net_device *net = dev->net;
 	struct usb_request *new_req;
 	struct usb_ep *in;
+	/* gether_disconnect() clears port_usb before it stops the endpoints */
+	struct gether *link = READ_ONCE(dev->port_usb);
+	bool single = skb != NULL;
 	int length;
 	int retval;
 
@@ -511,13 +514,23 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 	}
 	dev->net->stats.tx_packets++;
 
+	/* the buffer belongs to the skb, do not leave a pointer to it behind */
+	if (single) {
+		req->context = NULL;
+		req->buf = NULL;
+		dev_kfree_skb_any(skb);
+	}
+
 	spin_lock(&dev->req_lock);
 	list_add_tail(&req->list, &dev->tx_reqs);
 
-	if (dev->port_usb->multi_pkt_xfer) {
+	if (!single) {
 		dev->no_tx_req_used--;
 		req->length = 0;
-		in = dev->port_usb->in_ep;
+	}
+
+	if (!single && link && link->multi_pkt_xfer) {
+		in = link->in_ep;
 
 		if (!list_empty(&dev->tx_reqs)) {
 			new_req = container_of(dev->tx_reqs.next,
@@ -529,8 +542,8 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 
 				/* NCM requires no zlp if transfer is
 				 * dwNtbInMaxSize */
-				if (dev->port_usb->is_fixed &&
-					length == dev->port_usb->fixed_in_len &&
+				if (link->is_fixed &&
+					length == link->fixed_in_len &&
 					(length % in->maxpacket) == 0)
 					new_req->zero = 0;
 				else
@@ -552,6 +565,11 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 				switch (retval) {
 				default:
 					DBG(dev, "tx queue err %d\n", retval);
+					/* drop the data, keep the request */
+					spin_lock(&dev->req_lock);
+					new_req->length = 0;
+					list_add(&new_req->list, &dev->tx_reqs);
+					spin_unlock(&dev->req_lock);
 					break;
 				case 0:
 					spin_lock(&dev->req_lock);
@@ -569,7 +587,6 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 		}
 	} else {
 		spin_unlock(&dev->req_lock);
-		dev_kfree_skb_any(skb);
 	}
 
 	atomic_dec(&dev->tx_qlen);
@@ -612,11 +629,20 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	unsigned long		flags;
 	struct usb_ep		*in;
 	u16			cdc_filter;
+	bool			multi_pkt_xfer = false;
+	bool			supports_multi_frame = false;
+	bool			is_fixed = false;
+	u32			fixed_in_len = 0;
 
+	/* port_usb can go away at any time once the lock is released */
 	spin_lock_irqsave(&dev->lock, flags);
 	if (dev->port_usb) {
 		in = dev->port_usb->in_ep;
 		cdc_filter = dev->port_usb->cdc_filter;
+		multi_pkt_xfer = dev->port_usb->multi_pkt_xfer;
+		supports_multi_frame = dev->port_usb->supports_multi_frame;
+		is_fixed = dev->port_usb->is_fixed;
+		fixed_in_len = dev->port_usb->fixed_in_len;
 	} else {
 		in = NULL;
 		cdc_filter = 0;
@@ -630,7 +656,7 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	}
 
 	/* Allocate memory for tx_reqs to support multi packet transfer */
-	if (dev->port_usb->multi_pkt_xfer && !dev->tx_req_bufsize)
+	if (multi_pkt_xfer && !dev->tx_req_bufsize)
 		alloc_tx_buffer(dev);
 
 	/* apply outgoing CDC or RNDIS filters */
@@ -689,7 +715,7 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 			/* Multi frame CDC protocols may store the frame for
 			 * later which is not a dropped frame.
 			 */
-			if (dev->port_usb->supports_multi_frame)
+			if (supports_multi_frame)
 				goto multiframe;
 			goto drop;
 		}
@@ -699,7 +725,17 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	dev->tx_skb_hold_count++;
 	spin_unlock_irqrestore(&dev->req_lock, flags);
 
-	if (dev->port_usb->multi_pkt_xfer) {
+	if (multi_pkt_xfer) {
+		if (!req->buf) {
+			req->buf = kmalloc(dev->tx_req_bufsize, GFP_ATOMIC);
+			req->length = 0;
+		}
+		if (!req->buf ||
+		    req->length + skb->len > dev->tx_req_bufsize) {
+			req->length = 0;
+			dev_kfree_skb_any(skb);
+			goto drop;
+		}
 		memcpy(req->buf + req->length, skb->data, skb->len);
 		req->length = req->length + skb->len;
 		length = req->length;
@@ -729,8 +765,8 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	req->complete = tx_complete;
 
 	/* NCM requires no zlp if transfer is dwNtbInMaxSize */
-	if (dev->port_usb->is_fixed &&
-	    length == dev->port_usb->fixed_in_len &&
+	if (is_fixed &&
+	    length == fixed_in_len &&
 	    (length % in->maxpacket) == 0)
 		req->zero = 0;
 	else
@@ -766,8 +802,17 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	}
 
 	if (retval) {
-		if (!dev->port_usb->multi_pkt_xfer)
+		if (!multi_pkt_xfer) {
+			req->context = NULL;
+			req->buf = NULL;
 			dev_kfree_skb_any(skb);
+		} else {
+			/* or the next packets pile up behind this one */
+			spin_lock_irqsave(&dev->req_lock, flags);
+			req->length = 0;
+			dev->no_tx_req_used--;
+			spin_unlock_irqrestore(&dev->req_lock, flags);
+		}
 drop:
 		dev->net->stats.tx_dropped++;
 multiframe:
@@ -1200,7 +1245,10 @@ void gether_cleanup(struct eth_dev *dev)
 		return;
 
 	unregister_netdev(dev->net);
-	flush_work(&dev->work);
+	/* rx_work can schedule work, so it has to go first */
+	cancel_work_sync(&dev->rx_work);
+	cancel_work_sync(&dev->work);
+	skb_queue_purge(&dev->rx_frames);
 	free_netdev(dev->net);
 }
 EXPORT_SYMBOL_GPL(gether_cleanup);
